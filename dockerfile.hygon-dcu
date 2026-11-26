@@ -1,0 +1,162 @@
+# ============================================================
+# LazyLLM 海光 DCU / HCU 版镜像 (K100_AI, Chengdu C-3000)
+#
+# Build context: back/LazyLLM  (即本目录)
+#   docker build -f dockerfile.hygon-dcu -t dfplatform/llm-service:hygon .
+#   (需先对 harbor.sourcefind.cn:5443 执行 docker login)
+#
+# 基础镜像选用已有 DCU vllm 镜像: Python 3.10 / DTK 25.04.2 / ROCm-HIP torch。
+# 与宿主机 DTK 25.04、许可模块 _launcher.cpython-310-x86_64-linux-gnu.so 对齐。
+# 不要改用 py3.11 的 pytorch 基础镜像, 否则 cpython-310 的 .so 无法加载。
+#
+# 镜像不内置 _launcher.so, 由 compose 运行时单文件只读挂载; 更新许可只换文件 + restart。
+#
+# 关键差异 (相对 dockerfile.ascend-910b3):
+#   - 不执行 `lazyllm install` 全量 extra: 它会拉 CUDA 版 vllm/lightllm/lmdeploy,
+#     在 DCU 上不可用。基础镜像已自带 DCU/ROCm 版 vllm 与 torch。
+#   - 不装 torch_npu / CANN / dlinfer; 后端由 LAZYLLM_HYGON_VISIBLE 控制。
+#   - hy-smi 来自宿主机 hyhal (驱动组件), 由 compose 挂载, 不固化进镜像。
+# ============================================================
+
+ARG DCU_BASE_IMAGE=harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.9.2-ubuntu22.04-dtk25.04.2-1226-das1.7-py3.10-20251226
+FROM ${DCU_BASE_IMAGE}
+
+ARG LAZYLLM_VERSION=0.7.1
+ARG SENTENCE_TRANSFORMERS_VERSION=3.0.1
+ARG INFINITY_EMB_VERSION=0.0.77
+# 训练依赖需要 DCU 版 deepspeed/llamafactory; 设 false 可只构建推理镜像
+ARG INSTALL_TRAIN_DEPS=true
+ARG DEEPSPEED_VERSION=0.15.0
+ARG LLAMA_FACTORY_VERSION=0.9.4.dev2
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=Asia/Shanghai
+ENV PIP_INDEX_URL=${PIP_INDEX_URL}
+
+# ------------------------------------------------------------------
+# 1. 基础系统软件
+# ------------------------------------------------------------------
+RUN set -ex && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git wget curl vim ca-certificates redis-server zip unzip ffmpeg libgl1 && \
+    rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------
+# 2. LazyLLM 及推理侧依赖
+#    不跑 `lazyllm install <extra>`: 避免覆盖基础镜像自带的 DCU vllm/torch,
+#    也避免拉仅 CUDA 可用的 lightllm/vllm wheel。
+# ------------------------------------------------------------------
+RUN set -ex && \
+    python -m pip install --no-cache-dir "lazyllm==${LAZYLLM_VERSION}" && \
+    python -m pip install --no-cache-dir \
+        "sentence-transformers==${SENTENCE_TRANSFORMERS_VERSION}" \
+        "infinity-emb==${INFINITY_EMB_VERSION}"
+
+# ------------------------------------------------------------------
+# 3. 训练依赖 (可选, INSTALL_TRAIN_DEPS=false 时跳过)
+#    deepspeed 在 DCU 上需要 hipcc 现场编译算子, 基础镜像已提供 /opt/dtk/bin/hipcc。
+# ------------------------------------------------------------------
+RUN set -ex && \
+    if [ "${INSTALL_TRAIN_DEPS}" = "true" ]; then \
+        python -m pip install --no-cache-dir \
+            "deepspeed==${DEEPSPEED_VERSION}" \
+            "lazyllm-llamafactory==${LLAMA_FACTORY_VERSION}" peft accelerate; \
+    fi
+
+# ------------------------------------------------------------------
+# 4. 本地源码覆盖已安装的 lazyllm .py (合并拷贝, 保留 lazyllm_cpp*.so)
+#    包含本次新增的 common/device.py、launcher/base.py 等海光适配。
+#    只拷 lazyllm/ + pyproject.toml, 不把 lazyllm_lmdeploy/ 和未跟踪的 vendor-*.tgz
+#    塞进临时层 (Ascend arm64 专用产物, DCU 用不上, 白占镜像层空间)。
+# ------------------------------------------------------------------
+COPY lazyllm /tmp/LazyLLM/lazyllm
+COPY pyproject.toml /tmp/LazyLLM/pyproject.toml
+RUN set -ex && \
+    SITE=$(python -c "import site;print(site.getsitepackages()[0])") && \
+    cp -rf /tmp/LazyLLM/lazyllm/. "$SITE/lazyllm/" && \
+    cp -f /tmp/LazyLLM/pyproject.toml "$SITE/lazyllm/pyproject.toml" && \
+    find "$SITE/lazyllm" -name '__pycache__' -type d -exec rm -rf {} + && \
+    python -c "import lazyllm, pathlib; print('lazyllm from', pathlib.Path(lazyllm.__file__).parent)"
+
+# 暂时不做续训兼容
+# ------------------------------------------------------------------
+# 4b. 续训兼容: transformers 的 check_torch_load_is_safe() (CVE-2025-32434) 在
+#     torch<2.6 时禁止 torch.load。DCU 基础镜像 torch 为 2.5.x, 而续训恢复
+#     optimizer.pt / scheduler.pt 必须走 torch.load (非 safetensors), 会直接抛
+#     ValueError。模型权重本身是 safetensors, 不受影响。
+#
+#     做法: 直接在定义处 (import_utils.py) 把函数体置为 no-op。Python 的
+#     `from .utils import check_torch_load_is_safe` 导入的是函数对象, 容器启动
+#     时 import 的就是改后版本, 所有调用点 (trainer 等) 自动生效, 无需逐个改。
+#     内部平台只加载自己训练的 checkpoint。torch>=2.6 时整段跳过。
+# ------------------------------------------------------------------
+# RUN python - <<'PY'
+# try:
+#     import torch
+#     import transformers.utils.import_utils as iu
+# except ImportError as e:
+#     print('skip patch:', e)
+#     raise SystemExit(0)
+# if tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]) >= (2, 6):
+#     print('skip patch: torch>=2.6')
+#     raise SystemExit(0)
+# f = iu.__file__
+# lines = open(f, encoding='utf-8').read().splitlines(keepends=True)
+# out, in_def, done = [], False, False
+# for line in lines:
+#     if line.startswith('def check_torch_load_is_safe()'):
+#         in_def = True
+#         out.append(line)
+#         continue
+#     if in_def and not done:
+#         indent = line[:len(line) - len(line.lstrip())]
+#         if line.strip() and not line.lstrip().startswith('#'):
+#             out.append(indent + 'return  # lazyllm-dcu-noop\n')
+#             done = True
+#         out.append(line)
+#         in_def = False
+#         continue
+#     out.append(line)
+# if done:
+#     with open(f, 'w', encoding='utf-8') as fh:
+#         fh.writelines(out)
+#     import py_compile
+#     py_compile.compile(f, doraise=True)
+#     print('patched', f)
+# else:
+#     print('WARN: check_torch_load_is_safe definition not found, resume may fail')
+# PY
+
+# ------------------------------------------------------------------
+# 5. DTK 运行环境固化
+#    基础镜像自带 DTK; 宿主机 hyhal(hy-smi) 由 compose 挂载, 这里把其 lib 路径并入。
+# ------------------------------------------------------------------
+ENV PATH=/opt/dtk/bin:/opt/dtk/llvm/bin:/opt/dtk/hip/bin:/opt/hyhal/bin:$PATH
+ENV LD_LIBRARY_PATH=/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:${LD_LIBRARY_PATH}
+RUN printf '%s\n' /opt/dtk/lib /opt/dtk/lib64 /opt/hyhal/lib /opt/hyhal/lib64 > /etc/ld.so.conf.d/dtk.conf && ldconfig || true
+
+# DeepSpeed import 期各 op builder 会读 CUDA_HOME 判断兼容性 (如 gds.py 里
+# os.path.join(CUDA_HOME, "lib64"))。DCU/HIP 下该值为 None 会直接抛 TypeError,
+# 导致 trl/llamafactory 的 DPO/SFT import 链失败。指向 DTK 后, op builder 的
+# exists 检查会自然失败并安全跳过 CUDA 专用算子, 不影响 ROCm 训练。
+ENV CUDA_HOME=/opt/dtk
+
+# ------------------------------------------------------------------
+# 6. 可见设备与运行配置
+#    Hygon 用 HIP_VISIBLE_DEVICES; CUDA/NPU 都关掉, 避免 Infinity 等误用 NVIDIA 语义。
+# ------------------------------------------------------------------
+ENV LAZYLLM_DEFAULT_LAUNCHER=empty
+ENV LAZYLLM_CUDA_VISIBLE=false
+ENV LAZYLLM_NPU_VISIBLE=false
+ENV LAZYLLM_HYGON_VISIBLE=true
+ENV LAZYLLM_MODEL_SOURCE=modelscope
+ENV APP=/app
+ENV WORKDIR_ROOT=/root
+WORKDIR /root
+
+RUN rm -rf /tmp/LazyLLM && python -m pip cache purge || true
+
+EXPOSE 31340 31341
+
+ENTRYPOINT ["/bin/bash"]

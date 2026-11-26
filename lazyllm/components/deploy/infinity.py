@@ -4,6 +4,7 @@ import random
 
 import lazyllm
 from lazyllm import launchers, LazyLLMCMD, ArgsDict, LOG
+from lazyllm.common.device import visible_devices_enabled
 from .base import LazyLLMDeployBase, verify_fastapi_func
 from .utils import get_log_path, make_log_dir, parse_options_keys
 
@@ -53,15 +54,14 @@ class Infinity(LazyLLMDeployBase):
                 available_gpus = self._launcher._get_idle_gpus()
                 required_count = self._launcher.ngpus
                 if required_count <= len(available_gpus):
+                    # Infinity uses numeric device ids. When a visible-devices env is
+                    # enabled, the process sees a remapped logical id space (0..N-1).
                     try:
-                        use_cuda_visible = lazyllm.config['cuda_visible']
-                    except (KeyError, AttributeError):
-                        use_cuda_visible = False
-                    if use_cuda_visible:
-                        # Use logical GPU IDs (0, 1, 2...) when CUDA_VISIBLE_DEVICES is set
-                        gpu_ids = ','.join(map(str, range(required_count)))
-                    else:
-                        # Use physical GPU IDs when CUDA_VISIBLE_DEVICES is not set
+                        if visible_devices_enabled():
+                            gpu_ids = ','.join(map(str, range(required_count)))
+                        else:
+                            gpu_ids = ','.join(map(str, available_gpus[:required_count]))
+                    except Exception:
                         gpu_ids = ','.join(map(str, available_gpus[:required_count]))
                     cmd += f'--device-id={gpu_ids} '
                 else:

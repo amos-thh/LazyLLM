@@ -13,10 +13,10 @@ x-cloud-env: &cloud-env
 
   # ---- 数据 / 模型路径 (必须与 api 侧一致, 否则找不到上传的配置文件与模型) ----
   LAZYLLM_MODEL_PATH: /mnt/lustre/share_data/models
-  LAZYLLM_UPLOAD_PATH: /mnt/lustre/share_data/lazycraft/upload
-  LAZYLLM_MODEL_CACHE_DIR: /mnt/lustre/share_data/lazycraft/model_cache
-  HUGGINGFACE_HUB_CACHE: /mnt/lustre/share_data/lazycraft/exist_model/config
-  EXIST_MODEL_PATH: /mnt/lustre/share_data/lazycraft/exist_model/models_hub
+  LAZYLLM_UPLOAD_PATH: /mnt/lustre/share_data/dfplatform/upload
+  LAZYLLM_MODEL_CACHE_DIR: /mnt/lustre/share_data/dfplatform/model_cache
+  HUGGINGFACE_HUB_CACHE: /mnt/lustre/share_data/dfplatform/exist_model/config
+  EXIST_MODEL_PATH: /mnt/lustre/share_data/dfplatform/exist_model/models_hub
   LAZYLLM_TEMP_DIR: /mnt/lustre/share_data/temp
   LAZYLLM_INFER_LOG_ROOT: /mnt/lustre/share_data/logs/infer
   LAZYLLM_TRAIN_TARGET_ROOT: /mnt/lustre/share_data/finetune_models
@@ -94,7 +94,7 @@ services:
       LAZYLLM_LOG_FILE_LEVEL: ${LAZYLLM_LOG_FILE_LEVEL:-INFO}
 
     volumes:
-      # 与全栈 docker-compose.yml 共用同一份数据盘 (从本目录回溯到 LazyCraft/docker/volumes)
+      # 与全栈 docker-compose.yml 共用同一份数据盘 (从本目录回溯到 dfplatform/docker/volumes)
       # 目录结构不同时用 SHARE_DATA_DIR 覆盖, 例如 SHARE_DATA_DIR=/data/share_data
       - ${SHARE_DATA_DIR:-./volumes/share_data}:/mnt/lustre/share_data
       - ./license/_launcher.cpython-310-aarch64-linux-gnu.so:/opt/llm-service/_launcher.cpython-310-aarch64-linux-gnu.so:ro

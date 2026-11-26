@@ -1,14 +1,11 @@
-import os
 import re
 import time
 import uuid
 import copy
 import psutil
 import random
-import shutil
 import threading
 import subprocess
-import importlib.util
 import multiprocessing
 from enum import Enum
 from datetime import datetime
@@ -17,6 +14,8 @@ from collections import defaultdict
 import lazyllm
 from lazyllm.common import RecentQueue as Queue
 from lazyllm import LazyLLMRegisterMetaClass, LazyLLMCMD, final, LOG
+from lazyllm.common.device import (DEVICE_LABEL, detect_backend, get_idle_accelerators,
+                                   get_visible_env, visible_devices_enabled)
 
 
 class Status(Enum):
@@ -82,42 +81,8 @@ lazyllm.config.add('cuda_visible', bool, False, 'CUDA_VISIBLE',
                    description='Whether to set the CUDA_VISIBLE_DEVICES environment variable.')
 lazyllm.config.add('npu_visible', bool, False, 'NPU_VISIBLE',
                    description='Whether to set the ASCEND_RT_VISIBLE_DEVICES environment variable.')
-
-
-def _is_npu_available():
-    if importlib.util.find_spec('torch_npu') is not None:
-        return True
-    return shutil.which('npu-smi') is not None
-
-
-def parse_npu_smi_info(output):
-    # npu-smi prints two rows per NPU. The first row carries the NPU index and name;
-    # the second row carries the Bus-Id and a combined cell holding AICore(%), then
-    # Memory-Usage(MB) and HBM-Usage(MB). We take the LAST "used / total" pair of that
-    # row, which is HBM-Usage regardless of whether the columns are pipe-separated.
-    results, current_index = [], None
-    pair_re = re.compile(r'(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)')
-    for line in output.splitlines():
-        line = line.strip()
-        if not line.startswith('|'):
-            current_index = None
-            continue
-        cells = [c.strip() for c in line.strip('|').split('|')]
-        first = cells[0].split()[0] if cells and cells[0] else ''
-        if not first.isdigit():
-            continue
-        if len(cells) > 1 and ':' in cells[1]:  # second row of an NPU (Bus-Id present)
-            index = current_index if current_index is not None else int(first)
-            pairs = pair_re.findall(' '.join(cells[2:]))
-            if pairs:
-                used, total = float(pairs[-1][0]), float(pairs[-1][1])
-                if total > 0:
-                    results.append({'index': index, 'hbm_total_mib': int(total),
-                                    'hbm_used_mib': int(used), 'hbm_free_mib': int(total - used)})
-            current_index = None
-        else:  # first row of an NPU: cell[0] is "<index> <name>"
-            current_index = int(first)
-    return results
+lazyllm.config.add('hygon_visible', bool, False, 'HYGON_VISIBLE',
+                   description='Whether to set the HIP_VISIBLE_DEVICES environment variable.')
 
 
 # store cmd, return message and command output.
@@ -251,18 +216,18 @@ class EmptyLauncher(LazyLLMLaunchersBase):
         def _wrap_cmd(self, cmd):
             if self._launcher.ngpus == 0:
                 return cmd
+            backend = detect_backend()
             devices = self._launcher._get_idle_gpus()
-            use_npu = _is_npu_available() and shutil.which('nvidia-smi') is None
-            visible_env = 'ASCEND_RT_VISIBLE_DEVICES' if use_npu else 'CUDA_VISIBLE_DEVICES'
-            visible_flag = lazyllm.config['npu_visible'] if use_npu else lazyllm.config['cuda_visible']
-            if devices and visible_flag:
+            visible_env = get_visible_env(backend)
+            visible_flag = visible_devices_enabled(backend)
+            if devices and visible_flag and visible_env:
                 if self._launcher.ngpus is None:
                     empty_cmd = f'export {visible_env}={devices[0]} && '
                 elif self._launcher.ngpus <= len(devices):
                     empty_cmd = f'export {visible_env}=' + \
                                 ','.join([str(n) for n in devices[:self._launcher.ngpus]]) + ' && '
                 else:
-                    kind = 'NPUs' if use_npu else 'GPUs'
+                    kind = DEVICE_LABEL.get(backend, 'GPU') + 's'
                     error_info = (f'Not enough {kind} available. Requested {self._launcher.ngpus} {kind}, '
                                   f'but only {len(devices)} are available.')
                     LOG.error(error_info)
@@ -328,60 +293,18 @@ class EmptyLauncher(LazyLLMLaunchersBase):
             raise RuntimeError('Invalid cmd given, please check the return value of cmd.')
 
     def _get_idle_gpus(self):
+        backend = detect_backend()
         try:
-            order_list = subprocess.check_output(
-                ['nvidia-smi', '--query-gpu=index,memory.free', '--format=csv,noheader,nounits'],
-                encoding='utf-8'
-            )
+            devices = get_idle_accelerators(backend=backend, with_memory=True)
         except Exception as e:
-            LOG.warning(f'Get idle gpus failed: {e}, if you have no gpu-driver, ignor it.')
-            if _is_npu_available():
-                return self._get_idle_npus()
+            LOG.warning(f'Get idle accelerators failed: {e}, if you have no driver, ignore it.')
             return []
-        lines = order_list.strip().split('\n')
+        label = DEVICE_LABEL.get(backend, 'GPU')
+        if devices:
+            LOG.info('Memory left:\n' + '\n'.join(
+                [f'{item[0]} {label}, left: {item[1]} MiB' for item in devices]))
+        return [info[0] for info in devices]
 
-        str_num = os.getenv('CUDA_VISIBLE_DEVICES', None)
-        if str_num:
-            sub_gpus = [int(x) for x in str_num.strip().split(',')]
-
-        gpu_info = []
-        for line in lines:
-            index, memory_free = line.split(', ')
-            if not str_num or int(index) in sub_gpus:
-                gpu_info.append((int(index), int(memory_free)))
-        gpu_info.sort(key=lambda x: x[1], reverse=True)
-        LOG.info('Memory left:\n' + '\n'.join([f'{item[0]} GPU, left: {item[1]} MiB' for item in gpu_info]))
-        return [info[0] for info in gpu_info]
-
-    def _get_idle_npus(self):
-        try:
-            output = subprocess.check_output(['npu-smi', 'info'], encoding='utf-8', errors='ignore')
-        except Exception as e:
-            LOG.warning(f'Get idle npus failed: {e}, if you have no npu-driver, ignor it.')
-            return []
-        npu_info = [(item['index'], item['hbm_free_mib']) for item in parse_npu_smi_info(output)]
-        npu_info.sort(key=lambda x: x[1], reverse=True)
-
-        # 手工挂载设备(无 ascend-docker-runtime)时, npu-smi 报的是物理卡号
-        # (如 6/7), 但 ASCEND_RT_VISIBLE_DEVICES 要的是容器内 ACL 重新编号
-        # 后的逻辑卡号(0..N-1)。直接拿物理卡号会报
-        #   set ASCEND_RT_VISIBLE_DEVICES:7 error, input data rang[0-1)
-        # 这里按 /dev/davinci* 的顺序做 物理->逻辑 映射。
-        try:
-            phys_ids = sorted({int(name[7:]) for name in os.listdir('/dev')
-                               if name.startswith('davinci') and name[7:].isdigit()})
-            phys_to_logical = {phys: idx for idx, phys in enumerate(phys_ids)}
-        except OSError:
-            phys_to_logical = {}
-        npu_info = [(phys_to_logical.get(idx, idx), mem) for idx, mem in npu_info]
-
-        str_num = os.getenv('ASCEND_RT_VISIBLE_DEVICES', None)
-        if str_num:
-            # 已注入的值可能是物理号(手工误填)或逻辑号(k8s), 统一换算到逻辑空间再过滤
-            sub_npus = [phys_to_logical.get(int(x), int(x)) for x in str_num.strip().split(',')]
-            npu_info = [item for item in npu_info if item[0] in sub_npus]
-        LOG.info('Memory left:\n' + '\n'.join([f'{item[0]} NPU, left: {item[1]} MiB' for item in npu_info]))
-        return [info[0] for info in npu_info]
 
 class RemoteLauncher(LazyLLMLaunchersBase):
     def __new__(cls, *args, sync=False, ngpus=1, **kwargs):

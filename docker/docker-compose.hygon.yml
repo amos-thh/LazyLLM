@@ -1,0 +1,104 @@
+# 海光 DCU / HCU 专用编排 (K100_AI, C-3000)
+#
+# 用法 (在本文件所在目录执行):
+#   docker compose -f docker-compose.hygon.yml up -d --build
+#
+# 与 docker-compose.yml (Ascend) 完全独立, 互不影响。
+# 设备: /dev/kfd + /dev/dri (实测卡0-3, renderD128-131), 无专用 runtime, 手工挂载。
+# hy-smi 来自宿主机 hyhal, 只读挂进容器, 版本 1.19.0 / rocm-smi-lib 7.6.0。
+# 许可 .so 必须是 x86_64 的 cpython-310 版本: _launcher.cpython-310-x86_64-linux-gnu.so。
+
+name: dfplatform
+
+x-hygon-env: &hygon-env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LAZYLLM_DEFAULT_LAUNCHER: empty
+  LAZYLLM_CUDA_VISIBLE: "False"
+  LAZYLLM_NPU_VISIBLE: "False"
+  LAZYLLM_HYGON_VISIBLE: "True"      # 由 launcher 按空闲显存设置 HIP_VISIBLE_DEVICES
+  LAZYLLM_MODEL_SOURCE: ${LAZYLLM_MODEL_SOURCE:-modelscope}
+  # DeepSpeed import 期 op builder 读 CUDA_HOME; DCU 下必须为非空, 指向 DTK 即可
+  CUDA_HOME: ${CUDA_HOME:-/opt/dtk}
+
+  LAZYLLM_MODEL_PATH: /mnt/lustre/share_data/models
+  LAZYLLM_UPLOAD_PATH: /mnt/lustre/share_data/dfplatform/upload
+  LAZYLLM_MODEL_CACHE_DIR: /mnt/lustre/share_data/dfplatform/model_cache
+  HUGGINGFACE_HUB_CACHE: /mnt/lustre/share_data/dfplatform/exist_model/config
+  EXIST_MODEL_PATH: /mnt/lustre/share_data/dfplatform/exist_model/models_hub
+  LAZYLLM_TEMP_DIR: /mnt/lustre/share_data/temp
+  LAZYLLM_INFER_LOG_ROOT: /mnt/lustre/share_data/logs/infer
+  LAZYLLM_TRAIN_TARGET_ROOT: /mnt/lustre/share_data/finetune_models
+
+services:
+  llm-service:
+    container_name: llm-service
+    hostname: llm-service
+    image: ${LAZYLLM_IMAGE:-dfplatform/llm-service:hygon}
+    build:
+      context: ..
+      dockerfile: dockerfile.hygon-dcu
+      args:
+        DCU_BASE_IMAGE: ${DCU_BASE_IMAGE:-harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.9.2-ubuntu22.04-dtk25.04.2-1226-das1.7-py3.10-20251226}
+        LAZYLLM_VERSION: ${LAZYLLM_VERSION:-0.7.1}
+        INSTALL_TRAIN_DEPS: ${INSTALL_TRAIN_DEPS:-true}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+
+    # ---- 设备: 实测宿主机 /dev/kfd + /dev/dri ----
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+
+    ports:
+      - "${BIND_IP:-0.0.0.0}:${AMS_PORT:-31340}:31340"
+      - "${BIND_IP:-0.0.0.0}:${FT_PORT:-31341}:31341"
+
+    # ---- ROCm/HIP 多卡通信与 dataloader ----
+    ipc: host
+    shm_size: ${SHM_SIZE:-16gb}
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+      stack: 67108864
+    security_opt:
+      - seccomp:unconfined
+
+    environment:
+      !!merge <<: *hygon-env
+      LAZYLLM_EXPECTED_LOG_MODULES: ${LAZYLLM_EXPECTED_LOG_MODULES:-all}
+      LAZYLLM_LOG_FILE_LEVEL: ${LAZYLLM_LOG_FILE_LEVEL:-INFO}
+
+    volumes:
+      - ${SHARE_DATA_DIR:-./volumes/share_data}:/mnt/lustre/share_data
+      # 许可模块 (x86_64 / py3.10). 缺失时容器启动即 fail-closed。
+      - ${HYGON_LAUNCHER_SO:-./license/_launcher.cpython-310-x86_64-linux-gnu.so}:/opt/llm-service/_launcher.cpython-310-x86_64-linux-gnu.so:ro
+      # 宿主机 hyhal: hy-smi 本体 + 运行库 (基础镜像自带 DTK, 这里只补驱动侧组件)
+      - /usr/local/hyhal/bin/hy-smi:/opt/hyhal/bin/hy-smi:ro
+      - /opt/hyhal/lib:/opt/hyhal/lib:ro
+      - /opt/hyhal/lib64:/opt/hyhal/lib64:ro
+
+    networks:
+      - dfplatform-network
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        exec python -u -c 'import sys;sys.path.insert(0,"/opt/llm-service");import _launcher;_launcher.boot()'
+
+networks:
+  dfplatform-network:
+    name: ${LAZYLLM_NETWORK:-dfplatform-network}
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"

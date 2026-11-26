@@ -1,7 +1,6 @@
 import os
 import time
 import asyncio
-import subprocess
 import threading
 from datetime import datetime
 from pydantic import BaseModel, Field
@@ -11,7 +10,7 @@ from async_timeout import timeout
 
 import lazyllm
 from lazyllm.launcher import Status
-from lazyllm.launcher.base import parse_npu_smi_info
+from lazyllm.common.device import get_accelerator_status
 from lazyllm import FastapiApp as app
 from ..services import ServerBase
 
@@ -292,67 +291,9 @@ class InferServer(ServerBase):
             self._update_user_job_info(token)
         await self.authorize_current_user(token)
         try:
-            result = subprocess.run(
-                ['nvidia-smi', '--query-gpu=index,name,utilization.gpu,memory.total,memory.used,memory.free,temperature.gpu',
-                 '--format=csv,noheader,nounits'],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                return self._parse_nvidia_status(result.stdout)
-            return self._get_npu_status()
-        except FileNotFoundError:
-            npu_status = self._get_npu_status()
-            if npu_status is not None:
-                return npu_status
-            return {'gpu_count': 0, 'gpus': [], 'error': 'nvidia-smi not found (no NVIDIA GPU?)'}
-        except subprocess.TimeoutExpired:
-            return {'gpu_count': 0, 'gpus': [], 'error': 'nvidia-smi timed out'}
+            status = get_accelerator_status(timeout=10)
+            if status.get('error') and not status.get('gpus'):
+                return {'gpu_count': 0, 'gpus': [], 'error': status['error']}
+            return status
         except Exception as e:
             return {'gpu_count': 0, 'gpus': [], 'error': str(e)}
-
-    def _parse_nvidia_status(self, stdout):
-        visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', None)
-        visible_set = set(int(x) for x in visible_devices.strip().split(',')) if visible_devices else None
-        gpus = []
-        for line in stdout.strip().split('\n'):
-            if not line.strip():
-                continue
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) >= 7:
-                idx = int(parts[0])
-                if visible_set is not None and idx not in visible_set:
-                    continue
-                gpus.append({
-                    'index': idx,
-                    'name': parts[1],
-                    'utilization_gpu': f'{parts[2]}%',
-                    'memory_total_mb': parts[3],
-                    'memory_used_mb': parts[4],
-                    'memory_free_mb': parts[5],
-                    'temperature_gpu': f'{parts[6]}°C',
-                })
-        return {'gpu_count': len(gpus), 'gpus': gpus}
-
-    def _get_npu_status(self):
-        try:
-            result = subprocess.run(['npu-smi', 'info'], capture_output=True, text=True, timeout=10)
-            if result.returncode != 0:
-                return {'gpu_count': 0, 'gpus': [], 'error': result.stderr.strip()}
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return None
-        except Exception as e:
-            return {'gpu_count': 0, 'gpus': [], 'error': str(e)}
-
-        gpus = []
-        for item in parse_npu_smi_info(result.stdout):
-            idx = item['index']
-            gpus.append({
-                'index': idx,
-                'name': 'Ascend NPU',
-                'utilization_gpu': 'N/A',
-                'memory_total_mb': item['hbm_total_mib'],
-                'memory_used_mb': item['hbm_used_mib'],
-                'memory_free_mb': item['hbm_free_mib'],
-                'temperature_gpu': 'N/A',
-            })
-        return {'gpu_count': len(gpus), 'gpus': gpus}

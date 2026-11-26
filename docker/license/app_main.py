@@ -8,41 +8,32 @@ plaintext.  ASCII-only: stored inside the C extension.  Identifiers are
 kept deliberately terse so in-process traces reveal nothing meaningful.
 """
 import os
-import subprocess
 import threading
 import time
 
 
 def _probe():
     try:
-        from lazyllm.launcher.base import _is_npu_available, parse_npu_smi_info
-        if _is_npu_available():
-            out = subprocess.check_output(['npu-smi', 'info'],
-                                          encoding='utf-8', errors='ignore')
-            vis = (os.getenv('ASCEND_RT_VISIBLE_DEVICES') or '').strip()
-            def _phys():
-                try:
-                    return sorted({int(n[7:]) for n in os.listdir('/dev')
-                                   if n.startswith('davinci') and n[7:].isdigit()})
-                except OSError:
-                    return []
-            phys = _phys()
-            # 容器直挂卡: npu-smi 只列挂载的卡, /dev/davinci 存在时不再拿 env 过滤
-            allowed = None if phys else (vis.split(',') if vis else None)
-            if allowed is not None:
-                allowed = set(int(x) for x in allowed)
-            print('ASCEND_RT_VISIBLE_DEVICES = %s%s' %
-                  (vis or '(auto pick idlest)',
-                   '  (physical: %s)' % ','.join(map(str, phys)) if phys else ''),
-                  flush=True)
-            for dev in parse_npu_smi_info(out):
-                mark = '*' if (allowed is None or dev['index'] in allowed) else ' '
-                print('  %s NPU %s: free %s / %s MiB' % (mark, dev['index'],
-                      dev['hbm_free_mib'], dev['hbm_total_mib']), flush=True)
-        else:
-            print('WARN: NPU unavailable in container', flush=True)
+        from lazyllm.common.device import detect_backend, get_accelerator_status, get_visible_env
+        backend = detect_backend()
+        if backend == 'cpu':
+            print('WARN: no accelerator backend detected in container', flush=True)
+            return
+        env_name = get_visible_env(backend)
+        vis = (os.getenv(env_name) or '').strip() if env_name else ''
+        print('%s = %s' % (env_name or 'VISIBLE_DEVICES', vis or '(auto pick idlest)'), flush=True)
+        status = get_accelerator_status(backend=backend)
+        for dev in status.get('gpus', []):
+            total = dev.get('memory_total_mb', 'N/A')
+            free = dev.get('memory_free_mb', 'N/A')
+            util = dev.get('utilization_gpu', 'N/A')
+            name = dev.get('name', backend.upper())
+            print('  * %s %s: free %s / %s MiB, util %s' % (
+                name, dev.get('index', '?'), free, total, util), flush=True)
+        if status.get('error'):
+            print('accelerator preflight warning:', status['error'], flush=True)
     except Exception as exc:
-        print('NPU preflight skipped:', repr(exc), flush=True)
+        print('accelerator preflight skipped:', repr(exc), flush=True)
 
 
 def _w():

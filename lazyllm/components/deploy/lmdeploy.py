@@ -1,10 +1,10 @@
 import os
 import json
 import random
-import importlib.util
 
 import lazyllm
 from lazyllm import launchers, LazyLLMCMD, ArgsDict, LOG, config
+from lazyllm.common.device import BACKEND_ASCEND, detect_backend
 from .base import LazyLLMDeployBase, verify_fastapi_func
 from .utils import get_log_path, make_log_dir, parse_options_keys
 
@@ -13,6 +13,9 @@ config.add('lmdeploy_eager_mode', bool, False, 'LMDEPLOY_EAGER_MODE',
            description='Whether to use eager mode for lmdeploy. Auto-detected: enabled by default '
                        'on Ascend (torch_npu; the 910B graph runner crashes at warmup), disabled '
                        'elsewhere. Set LMDEPLOY_EAGER_MODE=true/false to override.')
+config.add('lmdeploy_device', str, '', 'LMDEPLOY_DEVICE',
+           description='Force lmdeploy --device value (ascend/cuda/maca/camb). '
+                       'When empty, it is auto-detected from the current accelerator.')
 
 class LMDeploy(LazyLLMDeployBase):
     keys_name_handle = {
@@ -68,7 +71,7 @@ class LMDeploy(LazyLLMDeployBase):
             return env.strip().lower() in ('1', 'true', 'on', 'yes')
         if config['lmdeploy_eager_mode']:
             return True
-        return importlib.util.find_spec('torch_npu') is not None
+        return detect_backend() == BACKEND_ASCEND
 
     def cmd(self, finetuned_model=None, base_model=None):
         if not os.path.exists(finetuned_model) or \
@@ -84,8 +87,13 @@ class LMDeploy(LazyLLMDeployBase):
                 self.kw['server-port'] = random.randint(30000, 40000)
             cmd = f'lmdeploy serve api_server {finetuned_model} --model-name lazyllm '
 
-            if importlib.util.find_spec('torch_npu') is not None:
-                cmd += '--device ascend '
+            device = (config['lmdeploy_device'] or '').strip().lower()
+            if not device and detect_backend() == BACKEND_ASCEND:
+                device = 'ascend'
+            # Hygon DCU/ROCm-like lmdeploy builds vary by image; operators should set
+            # LAZYLLM_LMDEPLOY_DEVICE explicitly when the backend requires a device flag.
+            if device:
+                cmd += f'--device {device} '
             if self._enable_eager_mode():
                 cmd += '--eager-mode '
             cmd += self.kw.parse_kwargs()
